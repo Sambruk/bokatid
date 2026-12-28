@@ -1,7 +1,14 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert');
-const { availableSlots, isSlotAvailable, intersectDays, unionDays } = require('../lib/slots');
+const {
+  availableSlots,
+  availableSlotsForGroup,
+  isSlotAvailable,
+  isGroupSlotAvailable,
+  intersectDays,
+  unionDays,
+} = require('../lib/slots');
 
 const RULES_VARDAG = [1, 2, 3, 4, 5].map((weekday) => ({ weekday, start_min: 9 * 60, end_min: 12 * 60 }));
 
@@ -223,4 +230,63 @@ test('unionen tar med en dag som bara en värd har, och sorterar dagarna', () =>
 
 test('unionen av inga värdar är tom', () => {
   assert.deepEqual(unionDays([]), []);
+});
+
+/* ---- grupptjänst: alla värdar ska vara med ---- */
+
+// Fallet från 2026-11-30 (Thomas och Ulf): 60 min, steg 60, buffert efter 15.
+const ET_GRUPP = { ...ET, duration_min: 60, slot_step_min: 60, buffer_after: 15 };
+const thomas = {
+  rules: [{ weekday: 1, start_min: 510, end_min: 720 }, { weekday: 1, start_min: 780, end_min: 1020 }],
+  overrides: [],
+  busy: [],
+  booked: [],
+};
+const ulf = { rules: [{ weekday: 1, start_min: 600, end_min: 720 }], overrides: [], busy: [], booked: [] };
+const grupp = {
+  timezone: 'Europe/Stockholm',
+  eventType: ET_GRUPP,
+  now: new Date('2026-01-01T00:00:00Z'),
+  fromDate: '2026-01-12', // måndag
+  toDate: '2026-01-12',
+};
+const lokalt = (iso) => new Date(iso).toLocaleTimeString('sv-SE', { timeZone: 'Europe/Stockholm', hour: '2-digit', minute: '2-digit' });
+
+test('grupp: olika fönsterstart ger ändå gemensamma tider (08:30 hos en, 10:00 hos en annan)', () => {
+  const [dag] = availableSlotsForGroup({ ...grupp, hosts: [thomas, ulf] });
+  assert.deepEqual(dag.slots.map((s) => lokalt(s.start)), ['10:00', '11:00']);
+  // Det gamla sättet – snitta starttider per värd – gav ingenting alls här.
+  const perVard = [thomas, ulf].map((h) => availableSlots({ ...grupp, ...h }));
+  assert.equal(intersectDays(perVard)[0].slots.length, 0);
+});
+
+test('grupp: upptaget hos vilken värd som helst tar bort tiden', () => {
+  const ulfUpptagen = { ...ulf, busy: [{ start: '2026-01-12T10:00:00Z', end: '2026-01-12T10:30:00Z' }] }; // 11:00–11:30 lokalt
+  const [dag] = availableSlotsForGroup({ ...grupp, hosts: [thomas, ulfUpptagen] });
+  // 10:00 + buffert 15 min krockar med 11:00, och 11:00 krockar direkt.
+  assert.deepEqual(dag.slots, []);
+});
+
+test('grupp: datumundantag hos en värd stänger dagen för gruppen', () => {
+  const ledig = { ...ulf, overrides: [{ on_date: '2026-01-12', unavailable: true }] };
+  const [dag] = availableSlotsForGroup({ ...grupp, hosts: [thomas, ledig] });
+  assert.deepEqual(dag.slots, []);
+});
+
+test('grupp: tak per dag räknas per värd', () => {
+  const full = { ...ulf, booked: [{ start: '2026-01-12T14:00:00Z', end: '2026-01-12T15:00:00Z' }] };
+  const et = { ...ET_GRUPP, max_per_day: 1 };
+  const [dag] = availableSlotsForGroup({ ...grupp, eventType: et, hosts: [thomas, full] });
+  assert.deepEqual(dag.slots, []);
+});
+
+test('grupp: en värd ger samma tider som availableSlots', () => {
+  const ensam = availableSlotsForGroup({ ...grupp, hosts: [thomas] });
+  assert.deepEqual(ensam, availableSlots({ ...grupp, ...thomas }));
+});
+
+test('grupp: isGroupSlotAvailable godtar gemensam tid och avvisar en som bara en värd har', () => {
+  const p = { ...grupp, hosts: [thomas, ulf] };
+  assert.equal(isGroupSlotAvailable(p, '2026-01-12T09:00:00.000Z'), true); // 10:00 lokalt
+  assert.equal(isGroupSlotAvailable(p, '2026-01-12T07:30:00.000Z'), false); // 08:30, bara Thomas
 });

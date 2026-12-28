@@ -24,6 +24,81 @@ const { DateTime, Interval } = require('luxon');
  * @returns {Array<{date: string, slots: Array<{start: string, end: string}>}>}
  */
 function availableSlots(p) {
+  const rulesByWeekday = groupRules(p.rules);
+  const overrideByDate = groupOverrides(p.overrides);
+  return slotsCore({
+    ...p,
+    windowsFor: (day) => windowsForDate(day, overrideByDate.get(day.toISODate()), rulesByWeekday),
+    bookedSets: [p.booked],
+  });
+}
+
+/**
+ * Lediga tider för en tjänst där SAMTLIGA värdar ska vara med.
+ *
+ * Värdarnas arbetsfönster snittas först, och rutnätet läggs sedan från det
+ * gemensamma fönstrets början. Att i stället räkna varje värds tider för sig
+ * och snitta starttiderna missar nästan allt: rutnätet börjar där varje värds
+ * fönster börjar, så 08:30, 09:30 … hos den ena och 10:00, 11:00 hos den andra
+ * har inget gemensamt trots att båda är lediga 10–12 (fel upptäckt 2026-11-30).
+ *
+ * @param {object} p  som availableSlots, men i stället för rules/overrides/busy/booked:
+ * @param {Array}  p.hosts  [{rules, overrides, busy, booked}] — en post per värd
+ */
+function availableSlotsForGroup(p) {
+  const hosts = p.hosts || [];
+  if (!hosts.length) return [];
+  const perVard = hosts.map((h) => ({ rules: groupRules(h.rules), overrides: groupOverrides(h.overrides) }));
+  return slotsCore({
+    ...p,
+    windowsFor: (day) =>
+      perVard
+        .map((v) => windowsForDate(day, v.overrides.get(day.toISODate()), v.rules))
+        .reduce((acc, w) => intersectWindows(acc, w)),
+    busy: hosts.flatMap((h) => h.busy || []),
+    bookedSets: hosts.map((h) => h.booked),
+  });
+}
+
+/** Kontrollerar en starttid mot gruppens gemensamma tider (samma regler som listan). */
+function isGroupSlotAvailable(p, startIso) {
+  const tz = p.timezone || 'Europe/Stockholm';
+  const local = DateTime.fromISO(startIso, { zone: 'utc' }).setZone(tz);
+  if (!local.isValid) return false;
+  const days = availableSlotsForGroup({ ...p, fromDate: local.toISODate(), toDate: local.toISODate() });
+  const wanted = local.toUTC().toISO();
+  return days.some((d) => d.slots.some((s) => s.start === wanted));
+}
+
+/** Snittet av två listor med fönster i minuter från midnatt. */
+function intersectWindows(a, b) {
+  const ut = [];
+  for (const x of a) {
+    for (const y of b) {
+      const start = Math.max(x.start_min, y.start_min);
+      const end = Math.min(x.end_min, y.end_min);
+      if (end > start) ut.push({ start_min: start, end_min: end });
+    }
+  }
+  return ut.sort((m, n) => m.start_min - n.start_min);
+}
+
+function groupRules(rules) {
+  const m = new Map();
+  for (const r of rules || []) {
+    if (!m.has(r.weekday)) m.set(r.weekday, []);
+    m.get(r.weekday).push(r);
+  }
+  return m;
+}
+
+function groupOverrides(overrides) {
+  const m = new Map();
+  for (const o of overrides || []) m.set(dateKey(o.on_date), o);
+  return m;
+}
+
+function slotsCore(p) {
   const tz = p.timezone || 'Europe/Stockholm';
   const et = p.eventType;
   const now = DateTime.fromJSDate(p.now ? new Date(p.now) : new Date()).setZone(tz);
@@ -39,16 +114,8 @@ function availableSlots(p) {
   const tillIntervall = (lista) =>
     (lista || []).map((b) => Interval.fromDateTimes(toDT(b.start, tz), toDT(b.end, tz))).filter((iv) => iv.isValid);
   const busy = tillIntervall(p.busy);
-  const booked = tillIntervall(p.booked);
-
-  const overrideByDate = new Map();
-  for (const o of p.overrides || []) overrideByDate.set(dateKey(o.on_date), o);
-
-  const rulesByWeekday = new Map();
-  for (const r of p.rules || []) {
-    if (!rulesByWeekday.has(r.weekday)) rulesByWeekday.set(r.weekday, []);
-    rulesByWeekday.get(r.weekday).push(r);
-  }
+  // Taket per dag gäller varje värd för sig.
+  const bookedSets = (p.bookedSets || [p.booked]).map(tillIntervall);
 
   const out = [];
   let day = DateTime.fromISO(p.fromDate, { zone: tz }).startOf('day');
@@ -58,10 +125,10 @@ function availableSlots(p) {
   let guard = 0;
   while (day <= lastDay && guard++ < 400) {
     const key = day.toISODate();
-    const windows = windowsForDate(day, overrideByDate.get(key), rulesByWeekday);
+    const windows = p.windowsFor(day);
     const slots = [];
 
-    if (windows.length && withinDayLimit(day, booked, et.max_per_day)) {
+    if (windows.length && bookedSets.every((booked) => withinDayLimit(day, booked, et.max_per_day))) {
       for (const w of windows) {
         for (let m = w.start_min; m + duration <= w.end_min; m += step) {
           const start = atMinutes(day, m, tz);
@@ -206,4 +273,12 @@ function formatSwedish(startIso, endIso, tz = 'Europe/Stockholm') {
   return `${s.toFormat("cccc d LLLL yyyy',' HH:mm")}–${e.toFormat('HH:mm')}`;
 }
 
-module.exports = { availableSlots, isSlotAvailable, intersectDays, unionDays, formatSwedish };
+module.exports = {
+  availableSlots,
+  availableSlotsForGroup,
+  isSlotAvailable,
+  isGroupSlotAvailable,
+  intersectDays,
+  unionDays,
+  formatSwedish,
+};

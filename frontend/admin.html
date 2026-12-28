@@ -207,8 +207,8 @@
           </div>
           <p class="hjalptext hjalptext--under" id="platsHjalp"></p>
           <fieldset id="vardarFalt">
-            <legend>Fler värdar på den här tjänsten</legend>
-            <p class="meta" style="margin-top:0">Väljer du fler personer visas bara tider då
+            <legend>Värdar på den här tjänsten</legend>
+            <p class="meta" style="margin-top:0">Du är alltid med. Väljer du fler personer visas bara tider då
                <strong>samtliga</strong> är lediga, enligt både veckoschema och kalender. Alla
                läggs till som deltagare i mötet.</p>
             <div id="vardarLista"></div>
@@ -2219,14 +2219,12 @@
     if (!ut) return;
     const andra = anvandare.filter((u) => u.active && u.id !== jag.user.id);
     ut.textContent = '';
-    if (!andra.length) {
-      const p = document.createElement('p');
-      p.className = 'meta';
-      p.textContent = 'Det finns inga andra användare att lägga till ännu.';
-      ut.append(p);
-      return;
-    }
-    for (const u of andra) {
+    // Den som äger tjänsten är alltid värd. Hen visas först, ikryssad och låst,
+    // så att det syns vilka som faktiskt deltar. Bara ägaren kan redigera en
+    // tjänst, så ägaren är alltid den inloggade.
+    const mig = anvandare.find((u) => u.id === jag.user.id) || jag.user;
+    const lista = [{ ...mig, aga: true }, ...andra];
+    for (const u of lista) {
       const id = `vard_${u.id}`;
       const rad = document.createElement('p');
       rad.style.margin = '0 0 0.35rem';
@@ -2234,17 +2232,32 @@
       kryss.type = 'checkbox';
       kryss.id = id;
       kryss.value = String(u.id);
-      kryss.dataset.vard = '1';
-      kryss.checked = valda.includes(u.id);
+      if (u.aga) {
+        kryss.checked = true;
+        kryss.disabled = true;
+      } else {
+        kryss.dataset.vard = '1';
+        kryss.checked = valda.includes(u.id);
+      }
       kryss.style.width = 'auto';
       kryss.style.marginRight = '0.4rem';
       const etikett = document.createElement('label');
       etikett.setAttribute('for', id);
       etikett.style.display = 'inline';
       etikett.style.fontWeight = '400';
-      etikett.textContent = u.name + (u.title ? `, ${u.title}` : '') + (u.kalender ? '' : ' (ingen kalender kopplad)');
+      etikett.textContent =
+        u.name +
+        (u.title ? `, ${u.title}` : '') +
+        (u.aga ? ' (du, alltid med)' : '') +
+        (u.kalender ? '' : ' (ingen kalender kopplad)');
       rad.append(kryss, etikett);
       ut.append(rad);
+    }
+    if (!andra.length) {
+      const p = document.createElement('p');
+      p.className = 'meta';
+      p.textContent = 'Det finns inga andra användare att lägga till ännu.';
+      ut.append(p);
     }
   }
 

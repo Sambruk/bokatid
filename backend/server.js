@@ -7,7 +7,7 @@ const path = require('path');
 const { DateTime } = require('luxon');
 
 const { pool, q, waitForDatabase, applySchema, seed, audit } = require('./lib/db');
-const { availableSlots, isSlotAvailable, intersectDays, formatSwedish } = require('./lib/slots');
+const { availableSlotsForGroup, isGroupSlotAvailable, formatSwedish } = require('./lib/slots');
 const { encrypt, decrypt, verifyPassword, hashPassword, randomToken, hashToken, pkce } = require('./lib/crypto');
 const graph = require('./lib/graph');
 const mail = require('./lib/mail');
@@ -313,10 +313,11 @@ async function slotsForHosts({ hosts, eventType, tz, fromDate, toDate, fromIso, 
     const { rules, overrides } = await loadSchedule(host);
     const { busy, booked, calendarChecked: last } = await busyFor(host, fromIso, toIso);
     if (!last) calendarChecked = false;
-    perVard.push(availableSlots({ timezone: tz, rules, overrides, eventType, busy, booked, fromDate, toDate }));
+    perVard.push({ rules, overrides, busy, booked });
   }
 
-  return { days: intersectDays(perVard), calendarChecked };
+  // Arbetsfönstren snittas före rutnätet läggs — se availableSlotsForGroup.
+  return { days: availableSlotsForGroup({ timezone: tz, eventType, hosts: perVard, fromDate, toDate }), calendarChecked };
 }
 
 const publicEventType = (e) => ({
@@ -527,21 +528,26 @@ async function skapaBokning(req, res, { host, eventType, hosts, amne = null }) {
   const fromIso = start.minus({ days: 1 }).toISO();
   const toIso = end.plus({ days: 1 }).toISO();
 
-  // Varje värd måste vara ledig. Räcker det inte för en av dem är tiden borta.
+  // Varje värd måste vara ledig. Kontrollen använder samma gruppmotor som
+  // listan, annars kunde en listad tid avvisas (rutnäten skiljer sig per värd).
+  const perVard = [];
   for (const enHost of found.hosts) {
     if (enHost.feed_url) await feedSync.uppdateraOmGammal(enHost, 2);
     const { rules, overrides } = await loadSchedule(enHost);
     const { busy, booked } = await busyFor(enHost, fromIso, toIso);
-    const ok = isSlotAvailable({ timezone: tz, rules, overrides, eventType, busy, booked }, start.toUTC().toISO());
-    if (!ok) {
-      return bad(
-        res,
-        409,
-        found.hosts.length > 1
-          ? `Tiden är inte längre ledig hos ${enHost.name}. Välj en annan tid.`
-          : 'Tiden är inte längre ledig. Välj en annan tid.'
-      );
-    }
+    perVard.push({ rules, overrides, busy, booked });
+  }
+  if (!isGroupSlotAvailable({ timezone: tz, eventType, hosts: perVard }, start.toUTC().toISO())) {
+    const upptagen = found.hosts.length > 1
+      ? found.hosts.find((_, i) => !isGroupSlotAvailable({ timezone: tz, eventType, hosts: [perVard[i]] }, start.toUTC().toISO()))
+      : null;
+    return bad(
+      res,
+      409,
+      upptagen
+        ? `Tiden är inte längre ledig hos ${upptagen.name}. Välj en annan tid.`
+        : 'Tiden är inte längre ledig. Välj en annan tid.'
+    );
   }
 
   const cancelToken = randomToken(24);
