@@ -20,8 +20,21 @@ const FONSTER_DAGAR = 120;
  */
 const UPPDATERA_VAR_MINUT = Number(process.env.FEED_INTERVALL_MINUTER) || 5;
 
-/** Hämtar en användares kalender och ersätter de sparade tiderna. */
-async function uppdatera(user) {
+/*
+ * En adress som inte går att läsa fem gånger i rad pausas: den läses då bara om
+ * en gång per dygn i bakgrunden (eller när någon sparar den på nytt).
+ */
+const PAUS_EFTER_FEL = 5;
+
+/**
+ * Hämtar en användares kalender och ersätter de sparade tiderna.
+ *
+ * Med { nyAdress } prövas en ny adress: den sparas på användaren först när
+ * kalendern gick att läsa. Förr sparades adressen innan, och en kalender som fick
+ * tolken att fastna lästes om vid varje start (granskning 2026-12-28, fynd 2).
+ */
+async function uppdatera(user, { nyAdress = null } = {}) {
+  if (nyAdress) user = { ...user, feed_url: nyAdress };
   if (!user.feed_url) return { ok: false, skal: 'ingen prenumeration' };
 
   const fromIso = new Date(Date.now() - 86400_000).toISOString();
@@ -51,11 +64,20 @@ async function uppdatera(user) {
       client.release();
     }
 
-    await q('UPDATE users SET feed_checked_at = now(), feed_error = NULL WHERE id = $1', [user.id]);
+    if (nyAdress) {
+      await q('UPDATE users SET feed_url = $2, feed_checked_at = now(), feed_error = NULL, feed_fel_i_rad = 0 WHERE id = $1', [user.id, nyAdress]);
+    } else {
+      await q('UPDATE users SET feed_checked_at = now(), feed_error = NULL, feed_fel_i_rad = 0 WHERE id = $1', [user.id]);
+    }
     return { ok: true, antal: upptaget.length };
   } catch (err) {
     const text = String(err.message).slice(0, 300);
-    await q('UPDATE users SET feed_checked_at = now(), feed_error = $2 WHERE id = $1', [user.id, text]);
+    if (nyAdress) {
+      // Den nya adressen sparas inte; den gamla prenumerationen (om någon) rörs inte.
+      await audit('system', 'feed_ny_adress_fel', { userId: user.id, fel: text });
+      return { ok: false, skal: text };
+    }
+    await q('UPDATE users SET feed_checked_at = now(), feed_error = $2, feed_fel_i_rad = feed_fel_i_rad + 1 WHERE id = $1', [user.id, text]);
     await audit('system', 'feed_fel', { userId: user.id, fel: text });
     return { ok: false, skal: text };
   }
@@ -81,7 +103,11 @@ async function sparadeTider(userId, fromIso, toIso) {
 
 /** Uppdaterar alla prenumerationer. Körs i bakgrunden. */
 async function uppdateraAlla() {
-  const { rows } = await q('SELECT * FROM users WHERE active AND feed_url IS NOT NULL');
+  const { rows } = await q(
+    `SELECT * FROM users WHERE active AND feed_url IS NOT NULL
+       AND (feed_fel_i_rad < $1 OR feed_checked_at IS NULL OR feed_checked_at < now() - interval '1 day')`,
+    [PAUS_EFTER_FEL]
+  );
   let lyckade = 0;
   for (const user of rows) {
     const r = await uppdatera(user);

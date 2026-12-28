@@ -12,32 +12,42 @@
 
 const dns = require('dns').promises;
 const net = require('net');
+const http = require('http');
+const https = require('https');
+const zlib = require('zlib');
 const ICAL = require('ical.js');
 
 const MAX_BYTES = 4_000_000;
 const TIMEOUT_MS = 15_000;
 const MAX_OMDIRIGERINGAR = 3;
 
-/** Privata, lokala och länklokala adresser — dit får hämtningen aldrig gå. */
+/*
+ * Adresser dit hämtningen aldrig får gå: privata, lokala, länklokala, reserverade
+ * och adresser som bäddar in andra (NAT64, 6to4, Teredo). net.BlockList matchar
+ * även IPv4-mappade IPv6-adresser i alla skrivsätt – den gamla strängjämförelsen
+ * släppte igenom t.ex. ::ffff:7f00:1 (= 127.0.0.1). Listan kompletterad efter
+ * säkerhetsgranskningen 2026-12-28 (fynd 11: 198.18.0.0/15, 64:ff9b::/96, hela fe80::/10).
+ */
+const SPARR = new net.BlockList();
+for (const [n, l] of [
+  ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8], ['169.254.0.0', 16],
+  ['172.16.0.0', 12], ['192.0.0.0', 24], ['192.0.2.0', 24], ['192.88.99.0', 24], ['192.168.0.0', 16],
+  ['198.18.0.0', 15], ['198.51.100.0', 24], ['203.0.113.0', 24], ['224.0.0.0', 4], ['240.0.0.0', 4],
+]) SPARR.addSubnet(n, l, 'ipv4');
+for (const [n, l] of [
+  ['::', 128], ['::1', 128], ['64:ff9b::', 96], ['64:ff9b:1::', 48], ['100::', 64], ['2001::', 32],
+  ['2001:db8::', 32], ['2002::', 16], ['fc00::', 7], ['fe80::', 10], ['fec0::', 10], ['ff00::', 8],
+]) SPARR.addSubnet(n, l, 'ipv6');
+
+/** Privata, lokala och reserverade adresser — dit får hämtningen aldrig gå. */
 function privatAdress(ip) {
-  if (net.isIPv4(ip)) {
-    const [a, b] = ip.split('.').map(Number);
-    if (a === 10 || a === 127 || a === 0) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 169 && b === 254) return true; // inkl. molnens metadatatjänst
-    if (a === 100 && b >= 64 && b <= 127) return true;
-    if (a >= 224) return true;
-    return false;
-  }
-  const v6 = ip.toLowerCase().replace(/^\[|\]$/g, '');
-  if (v6 === '::1' || v6 === '::') return true;
-  if (v6.startsWith('fe80') || v6.startsWith('fc') || v6.startsWith('fd')) return true;
-  if (v6.startsWith('::ffff:')) return privatAdress(v6.slice(7));
-  return false;
+  const ren = String(ip).replace(/^\[|\]$/g, '');
+  const typ = net.isIPv4(ren) ? 'ipv4' : net.isIPv6(ren) ? 'ipv6' : null;
+  if (!typ) return true; // okänt format: neka
+  return SPARR.check(ren, typ);
 }
 
-async function kontrolleraAdress(url) {
+async function kontrolleraAdress(url, { arPrivat = privatAdress, uppslag = dns.lookup } = {}) {
   let u;
   try {
     u = new URL(url);
@@ -48,41 +58,111 @@ async function kontrolleraAdress(url) {
     throw new Error('Adressen måste börja med https://');
   }
   // webcal:// är vanligt i kalenderprogram men är bara https i förklädnad.
-  const vardar = net.isIP(u.hostname) ? [u.hostname] : (await dns.lookup(u.hostname, { all: true })).map((a) => a.address);
+  const vardar = net.isIP(u.hostname.replace(/^\[|\]$/g, ''))
+    ? [u.hostname.replace(/^\[|\]$/g, '')]
+    : (await uppslag(u.hostname, { all: true })).map((a) => a.address);
   if (!vardar.length) throw new Error('Servernamnet går inte att slå upp');
   for (const ip of vardar) {
-    if (privatAdress(ip)) throw new Error('Adressen pekar på ett internt nät och kan inte användas');
+    if (arPrivat(ip)) throw new Error('Adressen pekar på ett internt nät och kan inte användas');
   }
   return u;
 }
 
-/** Hämtar ICS-innehållet, med egen hantering av omdirigeringar så varje hopp kontrolleras. */
-async function hamtaIcs(url) {
+/*
+ * DNS-uppslag vid själva anslutningen. Förr kontrollerades namnet med ett uppslag
+ * och fetch() gjorde ett eget – svarade DNS-servern med 127.0.0.1 andra gången gick
+ * förfrågan till den interna adressen (DNS-rebinding, fynd 11). Nu ansluter
+ * förfrågan till exakt den adress som kontrollerades här.
+ */
+function sakertUppslag({ uppslag = dns.lookup, arPrivat = privatAdress }) {
+  return (hostname, options, callback) => {
+    uppslag(hostname, { all: true }).then(
+      (adresser) => {
+        if (!adresser.length) return callback(new Error('Servernamnet går inte att slå upp'));
+        if (adresser.some((a) => arPrivat(a.address))) {
+          return callback(new Error('Adressen pekar på ett internt nät och kan inte användas'));
+        }
+        if (options && options.all) return callback(null, adresser);
+        callback(null, adresser[0].address, adresser[0].family);
+      },
+      (err) => callback(err)
+    );
+  };
+}
+
+/** En GET med kontrollerad anslutning, uppackning och byteräkning. */
+function hamtaEn(u, beroenden) {
+  const modul = u.protocol === 'https:' ? https : http;
+  return new Promise((resolve, reject) => {
+    const req = modul.get(u, {
+      lookup: sakertUppslag(beroenden),
+      headers: {
+        accept: 'text/calendar, text/plain;q=0.9, */*;q=0.5',
+        'accept-encoding': 'gzip, deflate, br',
+        'user-agent': 'Boka tid (kalenderprenumeration)',
+      },
+      timeout: TIMEOUT_MS,
+    }, (svar) => {
+      const status = svar.statusCode;
+      if ([301, 302, 303, 307, 308].includes(status)) {
+        svar.resume();
+        return resolve({ status, location: svar.headers.location });
+      }
+      if (status < 200 || status >= 300) {
+        svar.resume();
+        return resolve({ status });
+      }
+      const langd = Number(svar.headers['content-length'] || 0);
+      const kodning = String(svar.headers['content-encoding'] || '').toLowerCase();
+      if (!kodning && langd > MAX_BYTES) {
+        svar.destroy();
+        return reject(new Error(`Kalendern är för stor (${Math.round(langd / 1024)} kB)`));
+      }
+      // Byte räknas EFTER uppackning medan svaret läses: 0,45 MB gzip blev förr
+      // 1,5 GB i minnet innan storleken kontrollerades (fynd 2).
+      let strom = svar;
+      if (kodning === 'gzip' || kodning === 'x-gzip') strom = svar.pipe(zlib.createGunzip());
+      else if (kodning === 'deflate') strom = svar.pipe(zlib.createInflate());
+      else if (kodning === 'br') strom = svar.pipe(zlib.createBrotliDecompress());
+      else if (kodning && kodning !== 'identity') { svar.destroy(); return reject(new Error(`Okänd kodning: ${kodning}`)); }
+      const delar = [];
+      let lasta = 0;
+      strom.on('data', (d) => {
+        lasta += d.length;
+        if (lasta > MAX_BYTES) {
+          svar.destroy();
+          strom.destroy();
+          return reject(new Error('Kalendern är för stor'));
+        }
+        delar.push(d);
+      });
+      strom.on('end', () => resolve({ status, text: Buffer.concat(delar).toString('utf8') }));
+      strom.on('error', (e) => reject(new Error(`Kalendern kunde inte läsas: ${e.message}`)));
+    });
+    req.on('timeout', () => req.destroy(new Error('Servern svarade inte i tid')));
+    req.on('error', reject);
+  });
+}
+
+/**
+ * Hämtar ICS-innehållet, med egen hantering av omdirigeringar så varje hopp kontrolleras.
+ * `beroenden` ({ uppslag, arPrivat }) används bara av verifiera-sakerhet.js.
+ */
+async function hamtaIcs(url, beroenden = {}) {
   let aktuell = String(url).replace(/^webcal:\/\//i, 'https://');
 
   for (let hopp = 0; hopp <= MAX_OMDIRIGERINGAR; hopp++) {
-    const u = await kontrolleraAdress(aktuell);
-    const svar = await fetch(u, {
-      redirect: 'manual',
-      headers: { accept: 'text/calendar, text/plain;q=0.9, */*;q=0.5', 'user-agent': 'Boka tid (kalenderprenumeration)' },
-      signal: AbortSignal.timeout(TIMEOUT_MS),
-    });
+    const u = await kontrolleraAdress(aktuell, beroenden);
+    const svar = await hamtaEn(u, beroenden);
 
     if ([301, 302, 303, 307, 308].includes(svar.status)) {
-      const nasta = svar.headers.get('location');
-      if (!nasta) throw new Error(`Servern svarade ${svar.status} utan att säga vart`);
-      aktuell = new URL(nasta, u).toString();
+      if (!svar.location) throw new Error(`Servern svarade ${svar.status} utan att säga vart`);
+      aktuell = new URL(svar.location, u).toString();
       continue;
     }
-    if (!svar.ok) throw new Error(`Servern svarade ${svar.status}`);
-
-    const langd = Number(svar.headers.get('content-length') || 0);
-    if (langd > MAX_BYTES) throw new Error(`Kalendern är för stor (${Math.round(langd / 1024)} kB)`);
-
-    const text = await svar.text();
-    if (text.length > MAX_BYTES) throw new Error('Kalendern är för stor');
-    if (!/BEGIN:VCALENDAR/i.test(text)) throw new Error('Adressen svarar inte med en kalender (ingen VCALENDAR)');
-    return text;
+    if (svar.text === undefined) throw new Error(`Servern svarade ${svar.status}`);
+    if (!/BEGIN:VCALENDAR/i.test(svar.text)) throw new Error('Adressen svarar inte med en kalender (ingen VCALENDAR)');
+    return svar.text;
   }
   throw new Error('För många omdirigeringar');
 }
@@ -155,10 +235,10 @@ function tolkaIcs(text, { fromIso, toIso }) {
   return ihop;
 }
 
-/** Hämtar och tolkar i ett steg. */
+/** Hämtar och tolkar i ett steg. Tolkningen körs i en egen tråd med tidsgräns (fynd 2). */
 async function hamtaUpptaget(url, { fromIso, toIso }) {
   const text = await hamtaIcs(url);
-  return tolkaIcs(text, { fromIso, toIso });
+  return require('./ics-tolk').tolkaIcsIsolerat(text, { fromIso, toIso });
 }
 
 module.exports = { hamtaIcs, tolkaIcs, hamtaUpptaget, privatAdress, kontrolleraAdress };

@@ -164,7 +164,8 @@ Tre vägar, alla med minst 12 tecken som krav:
 annars blir det ett sätt att ta reda på vilka konton som existerar. Vad som
 faktiskt hände står i granskningsloggen. Länkarna lagras som sha256-hash, så en
 läckt databas inte innehåller användbara länkar, och varje lösenordsbyte säger
-upp alla pågående sessioner: har någon annan kommit åt kontot kastas den ut.
+upp alla pågående sessioner, oanvända återställningslänkar och agentnycklar: har
+någon annan kommit åt kontot kastas den ut. Agentnycklar behöver då skapas på nytt.
 
 Den som loggar in med Microsoft behöver inget lösenord alls. Två saker att veta: en ändrad e-postadress är den
 personen loggar in med i fortsättningen, även via Microsoft (kalenderkopplingen

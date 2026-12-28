@@ -297,6 +297,8 @@ ALTER TABLE users ADD CONSTRAINT users_role_check
 ALTER TABLE users ADD COLUMN IF NOT EXISTS feed_url TEXT;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS feed_error TEXT;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS feed_checked_at TIMESTAMPTZ;
+-- Misslyckade läsningar i rad; prenumerationen pausas efter fem (granskning 2026-12-28, fynd 2)
+ALTER TABLE users ADD COLUMN IF NOT EXISTS feed_fel_i_rad INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS organisation TEXT;
 
 -- Senast inlästa upptagna tider från en prenumeration. Sparas i databasen så att
@@ -378,3 +380,6 @@ ALTER TABLE poll_participants ADD COLUMN IF NOT EXISTS added_by INTEGER REFERENC
 -- poster deltagaren själv lagt in), så besluts- och avbrottsbeskedet listar dem
 -- som deltagaren ska ta bort själv.
 ALTER TABLE poll_participants ADD COLUMN IF NOT EXISTS ics_option_ids INTEGER[] NOT NULL DEFAULT '{}';
+
+-- Microsoft-inloggningen binds till webbläsaren som startade den (granskning 2026-12-28, fynd 5)
+ALTER TABLE oauth_states ADD COLUMN IF NOT EXISTS browser_hash TEXT;

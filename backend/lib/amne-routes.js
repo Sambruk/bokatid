@@ -149,6 +149,10 @@ module.exports = function amneRoutes({ router, helpers }) {
   router.post('/api/amnen/:slug/book', async (req, res) => {
     const kvot = req.agent ? `book:agent:${req.agent.tokenId}` : `book:${req.ip || 'okänd'}`;
     if (!rateLimit(kvot, req.agent ? 20 : 10, 10 * 60_000)) return bad(res, 429, 'För många bokningsförsök. Försök igen senare.');
+    // Gräns per ämne, oberoende av avsändare (granskning 2026-12-28, fynd 3).
+    if (!rateLimit(`book:amne:${String(req.params.slug).toLowerCase()}`, 30, 10 * 60_000)) {
+      return bad(res, 429, 'Många bokningar just nu. Försök igen om en stund.');
+    }
     if (req.agent && !req.agent.scopes.includes('boka')) return bad(res, 403, 'Nyckeln saknar behörigheten "boka"');
 
     const hittat = await hamtaAmne(str(req.params.slug, 80));

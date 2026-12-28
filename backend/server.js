@@ -3,10 +3,11 @@
 // Öppen källkod, byggd för svensk offentlig sektor.
 
 const express = require('express');
+require('./lib/async-fel'); // fel i async-rutter → felhanteraren (granskning 2026-12-28, fynd 1)
 const path = require('path');
 const { DateTime } = require('luxon');
 
-const { pool, q, waitForDatabase, applySchema, seed, audit } = require('./lib/db');
+const { pool, q, waitForDatabase, applySchema, seed, audit, saguppAllAtkomst } = require('./lib/db');
 const { availableSlotsForGroup, isGroupSlotAvailable, formatSwedish } = require('./lib/slots');
 const { encrypt, decrypt, verifyPassword, hashPassword, randomToken, hashToken, pkce } = require('./lib/crypto');
 const graph = require('./lib/graph');
@@ -44,7 +45,13 @@ const domainAllowed = (email) => {
 };
 
 const app = express();
-app.set('trust proxy', true);
+// Lita bara på vår egen proxy (nginx, ett steg). Med 'true' användes FÖRSTA
+// värdet i X-Forwarded-For – det som anroparen själv skrev – och varje påhittad
+// adress gav en ny kvot för inloggning, återställning och bokning
+// (säkerhetsgranskning 2026-12-28, fynd 3). Antal proxyer eller deras adresser
+// kan anges med TRUST_PROXY, t.ex. "2" eller "loopback, 10.0.0.0/8".
+const TRUST_PROXY = (process.env.TRUST_PROXY || '1').trim();
+app.set('trust proxy', /^\d+$/.test(TRUST_PROXY) ? Number(TRUST_PROXY) : TRUST_PROXY);
 /*
  * Bilder skickas som base64 och behöver mer utrymme än övriga anrop — base64 är
  * dessutom omkring en tredjedel större än filen. Gränsen höjs bara för
@@ -57,6 +64,16 @@ app.use((req, res, next) => {
   const uppladdning = UPPLADDNINGSVAGAR.some((v) => req.path.endsWith(v));
   express.json({ limit: uppladdning ? '3mb' : '64kb' })(req, res, next);
 });
+// Nolltecken i kropp eller adress avvisas direkt. PostgreSQL vägrar dem i text,
+// och ett sådant fel i inloggningen kraschade processen (granskning 2026-12-28, fynd 1).
+const harNolltecken = (v) => (typeof v === 'string' ? v.includes('\u0000')
+  : v && typeof v === 'object' ? Object.entries(v).some(([k, x]) => k.includes('\u0000') || harNolltecken(x)) : false);
+app.use((req, res, next) => {
+  if (/%00/i.test(req.originalUrl) || harNolltecken(req.body) || harNolltecken(req.query)) {
+    return res.status(400).json({ error: 'Ogiltiga tecken i anropet' });
+  }
+  next();
+});
 
 const router = express.Router();
 
@@ -64,14 +81,22 @@ const router = express.Router();
 
 const bad = (res, code, msg) => res.status(code).json({ error: msg });
 const isEmail = (s) => typeof s === 'string' && /^[^@\s]+@[^@\s.]+\.[^@\s]{2,}$/.test(s.trim()) && s.length <= 254;
-const str = (v, max = 500) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
-const int = (v) => (Number.isFinite(Number(v)) ? Math.trunc(Number(v)) : null);
+// Nolltecken tas bort (PostgreSQL vägrar dem i text) och tal utanför databasens
+// integer ger null i stället för ett databasfel (granskning 2026-12-28, fynd 1).
+const str = (v, max = 500) => (typeof v === 'string' ? v.replace(/\u0000/g, '').trim().slice(0, max) : '');
+const int = (v) => {
+  const n = Number(v);
+  return Number.isFinite(n) && Math.abs(n) <= 2147483647 ? Math.trunc(n) : null;
+};
 
 function cookies(req) {
   const out = {};
   for (const part of String(req.headers.cookie || '').split(';')) {
     const i = part.indexOf('=');
-    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+    if (i <= 0) continue;
+    const raw = part.slice(i + 1).trim();
+    // En trasig kaka (t.ex. "x=%") får inte kasta – den kraschade processen (fynd 1).
+    try { out[part.slice(0, i).trim()] = decodeURIComponent(raw); } catch { out[part.slice(0, i).trim()] = raw; }
   }
   return out;
 }
@@ -105,6 +130,15 @@ async function currentUser(req) {
   return rows[0] || null;
 }
 
+/*
+ * Rollen extern (leverantörer, samverkansparter) sköter sin del via den personliga
+ * länken och loggar aldrig in. Förr gick det att skaffa ett lösenord via
+ * återställningen och sedan få allt en vanlig användare har: kollegalistan,
+ * omröstningar som mejlar från organisationens adress, agentnycklar
+ * (säkerhetsgranskning 2026-12-28, fynd 7).
+ */
+const EXTERN_NEJ = 'Externa parter loggar inte in här. Använd din personliga länk.';
+
 async function requireAuth(req, res, next) {
   // En agentnyckel släpps bara in på de vitlistade rutterna och bara med rätt
   // behörighet. Ingen x-requested-with-kontroll: en Bearer-header skickas aldrig
@@ -115,11 +149,13 @@ async function requireAuth(req, res, next) {
     if (!agentNycklar.tillater(req.agent.scopes, krav)) {
       return bad(res, 403, `Nyckeln saknar behörigheten ${krav.map((k) => `"${k}"`).join(' eller ')}`);
     }
+    if (req.agent.user?.role === 'extern') return bad(res, 403, EXTERN_NEJ);
     req.user = req.agent.user;
     return next();
   }
   const user = await currentUser(req);
   if (!user) return bad(res, 401, 'Inte inloggad');
+  if (user.role === 'extern') return bad(res, 403, EXTERN_NEJ);
   // Skydd mot förfrågningar från andra webbplatser: admin-API:t kräver en
   // header som ett vanligt formulär på en främmande sida inte kan sätta.
   if (req.method !== 'GET' && req.get('x-requested-with') !== 'boka-tid') {
@@ -491,6 +527,10 @@ router.post('/api/book/:hostSlug/:eventSlug', async (req, res) => {
   const ip = req.ip || 'okänd';
   const kvot = req.agent ? `book:agent:${req.agent.tokenId}` : `book:${ip}`;
   if (!rateLimit(kvot, req.agent ? 20 : 10, 10 * 60_000)) return bad(res, 429, 'För många bokningsförsök. Försök igen senare.');
+  // Gräns per värd, oberoende av avsändare: mot massbokning av en värds tider (fynd 3).
+  if (!rateLimit(`book:host:${String(req.params.hostSlug).toLowerCase()}`, 30, 10 * 60_000)) {
+    return bad(res, 429, 'Många bokningar just nu. Försök igen om en stund.');
+  }
   if (req.agent && !req.agent.scopes.includes('boka')) return bad(res, 403, 'Nyckeln saknar behörigheten "boka"');
 
   const found = await findHostAndEvent(req.params.hostSlug, req.params.eventSlug);
@@ -528,33 +568,51 @@ async function skapaBokning(req, res, { host, eventType, hosts, amne = null }) {
   const fromIso = start.minus({ days: 1 }).toISO();
   const toIso = end.plus({ days: 1 }).toISO();
 
-  // Varje värd måste vara ledig. Kontrollen använder samma gruppmotor som
-  // listan, annars kunde en listad tid avvisas (rutnäten skiljer sig per värd).
-  const perVard = [];
+  // Kalendrarna läses om före låset: det kan ta sekunder hos en annan server.
   for (const enHost of found.hosts) {
     if (enHost.feed_url) await feedSync.uppdateraOmGammal(enHost, 2);
-    const { rules, overrides } = await loadSchedule(enHost);
-    const { busy, booked } = await busyFor(enHost, fromIso, toIso);
-    perVard.push({ rules, overrides, busy, booked });
-  }
-  if (!isGroupSlotAvailable({ timezone: tz, eventType, hosts: perVard }, start.toUTC().toISO())) {
-    const upptagen = found.hosts.length > 1
-      ? found.hosts.find((_, i) => !isGroupSlotAvailable({ timezone: tz, eventType, hosts: [perVard[i]] }, start.toUTC().toISO()))
-      : null;
-    return bad(
-      res,
-      409,
-      upptagen
-        ? `Tiden är inte längre ledig hos ${upptagen.name}. Välj en annan tid.`
-        : 'Tiden är inte längre ledig. Välj en annan tid.'
-    );
   }
 
+  /*
+   * Kontroll och sparande under ett lås per värd (pg_advisory_xact_lock, alltid i
+   * id-ordning så att två bokningar inte kan låsa varandra). Förr kunde två anrop
+   * samtidigt för 10:00–11:00 och 10:30–11:00 båda passera kontrollen och båda
+   * bekräftas; databasen stoppade bara exakt samma starttid
+   * (säkerhetsgranskning 2026-12-28, fynd 10).
+   */
   const cancelToken = randomToken(24);
   const icsUid = `${randomToken(12)}@boka.sambruk.se`;
   let booking;
+  const klient = await pool.connect();
   try {
-    const { rows } = await q(
+    await klient.query('BEGIN');
+    for (const id of [...new Set(found.hosts.map((h) => h.id))].sort((x, y) => x - y)) {
+      await klient.query('SELECT pg_advisory_xact_lock(4711, $1)', [id]);
+    }
+
+    // Varje värd måste vara ledig. Kontrollen använder samma gruppmotor som
+    // listan, annars kunde en listad tid avvisas (rutnäten skiljer sig per värd).
+    const perVard = [];
+    for (const enHost of found.hosts) {
+      const { rules, overrides } = await loadSchedule(enHost);
+      const { busy, booked } = await busyFor(enHost, fromIso, toIso);
+      perVard.push({ rules, overrides, busy, booked });
+    }
+    if (!isGroupSlotAvailable({ timezone: tz, eventType, hosts: perVard }, start.toUTC().toISO())) {
+      await klient.query('ROLLBACK');
+      const upptagen = found.hosts.length > 1
+        ? found.hosts.find((_, i) => !isGroupSlotAvailable({ timezone: tz, eventType, hosts: [perVard[i]] }, start.toUTC().toISO()))
+        : null;
+      return bad(
+        res,
+        409,
+        upptagen
+          ? `Tiden är inte längre ledig hos ${upptagen.name}. Välj en annan tid.`
+          : 'Tiden är inte längre ledig. Välj en annan tid.'
+      );
+    }
+
+    const { rows } = await klient.query(
       `INSERT INTO bookings (event_type_id, user_id, start_utc, end_utc, invitee_name,
          invitee_email, invitee_org, answers, cancel_token, ics_uid, amne_id, rubrik)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING *`,
@@ -562,21 +620,25 @@ async function skapaBokning(req, res, { host, eventType, hosts, amne = null }) {
        amne ? amne.crm_id : null, amne ? eventType.title : null]
     );
     booking = rows[0];
+
+    // Alla värdar knyts till bokningen i samma transaktion, så tiden blockeras för
+    // var och en även om någon av dem saknar kalenderkoppling.
+    for (const enHost of found.hosts) {
+      await klient.query('INSERT INTO booking_hosts (booking_id, user_id) VALUES ($1,$2) ON CONFLICT DO NOTHING', [
+        booking.id,
+        enHost.id,
+      ]);
+    }
+    await klient.query('COMMIT');
   } catch (err) {
+    await klient.query('ROLLBACK').catch(() => {});
     // 23505 = unik nyckel: två personer klickade på samma tid samtidigt.
     if (err.code === '23505') return bad(res, 409, 'Tiden blev bokad av någon annan. Välj en annan tid.');
     if (err.code === '23503') return bad(res, 400, 'Mötestypen finns inte längre');
     if (err.code === '23514') return bad(res, 400, 'Ogiltiga värden');
     throw err;
-  }
-
-  // Alla värdar knyts till bokningen, så tiden blockeras för var och en även
-  // om någon av dem saknar kalenderkoppling.
-  for (const enHost of found.hosts) {
-    await q('INSERT INTO booking_hosts (booking_id, user_id) VALUES ($1,$2) ON CONFLICT DO NOTHING', [
-      booking.id,
-      enHost.id,
-    ]);
+  } finally {
+    klient.release();
   }
 
   // Skriv in mötet i värdens M365-kalender. Lyckas det skickar M365 inbjudan,
@@ -803,12 +865,20 @@ router.post('/api/login', async (req, res) => {
   const email = str(req.body?.email, 254).toLowerCase();
   const password = String(req.body?.password || '');
   if (!rateLimit(`login:${req.ip}`, 10, 15 * 60_000)) return bad(res, 429, 'För många försök. Vänta en stund.');
+  // Gräns per konto, oberoende av avsändare (fynd 3). Högre än per adress så att
+  // den inte blir ett enkelt sätt att låsa ute någon; Microsoft-inloggningen
+  // påverkas inte.
+  if (email && !rateLimit(`login:konto:${email}`, 30, 15 * 60_000)) return bad(res, 429, 'För många försök. Vänta en stund.');
 
   const { rows } = await q('SELECT * FROM users WHERE lower(email) = $1 AND active', [email]);
   const user = rows[0];
   if (!user || !user.password_hash || !verifyPassword(password, user.password_hash)) {
     await audit(email, 'login_failed', { ip: req.ip });
     return bad(res, 401, 'Fel e-postadress eller lösenord');
+  }
+  if (user.role === 'extern') {
+    await audit(email, 'login_nekad_extern', { ip: req.ip });
+    return bad(res, 403, EXTERN_NEJ);
   }
   await startSession(res, user);
   await audit(user.email, 'login_ok', { via: 'losenord' });
@@ -881,11 +951,20 @@ router.post('/api/losenord/begar', async (req, res) => {
   }
   if (!isEmail(email)) return res.json(svar);
 
+  // Högst tre länkar per mottagare och timme, oavsett avsändare (fynd 3). Svaret är
+  // detsamma som annars, så gränsen avslöjar inte om kontot finns. Efter gränsen
+  // görs inget alls, så den senast skickade länken fortsätter att gälla.
+  if (!rateLimit(`atersRequest:mottagare:${email}`, 3, 60 * 60_000)) return res.json(svar);
+
   const { rows } = await q('SELECT * FROM users WHERE lower(email) = $1 AND active', [email]);
   const user = rows[0];
   if (!user) {
     await audit(email, 'losenord_begart_okand_adress', { ip: req.ip });
     return res.json(svar);
+  }
+  if (user.role === 'extern') {
+    await audit(email, 'losenord_begart_extern', { ip: req.ip });
+    return res.json(svar); // samma svar som för okänd adress
   }
 
   // Tidigare obrukade länkar slutar gälla när en ny begärs.
@@ -937,18 +1016,32 @@ router.post('/api/losenord/:token', async (req, res) => {
   if (!rows[0]) return bad(res, 404, 'Länken är använd eller har gått ut. Begär en ny.');
 
   const { rows: anv } = await q(
-    'UPDATE users SET password_hash = $2 WHERE id = $1 AND active RETURNING email',
+    "UPDATE users SET password_hash = $2 WHERE id = $1 AND active AND role <> 'extern' RETURNING email",
     [rows[0].user_id, hashPassword(nytt)]
   );
   if (!anv[0]) return bad(res, 404, 'Kontot är avstängt.');
 
-  // Alla sessioner sägs upp: har någon annan kommit åt kontot ska den kastas ut.
-  await q('DELETE FROM sessions WHERE user_id = $1', [rows[0].user_id]);
-  await audit(anv[0].email, 'losenord_aterstallt', { ip: req.ip });
-  res.json({ ok: true });
+  // All åtkomst sägs upp – sessioner, andra länkar och agentnycklar: har någon
+  // annan kommit åt kontot ska den kastas ut (fynd 9).
+  const aterkallade = await saguppAllAtkomst(rows[0].user_id);
+  await audit(anv[0].email, 'losenord_aterstallt', { ip: req.ip, agentnycklarAterkallade: aterkallade });
+  res.json({ ok: true, agentnycklarAterkallade: aterkallade });
 });
 
 /* ---------- M365-koppling ---------- */
+
+/*
+ * Microsoft-inloggningen binds till webbläsaren som startade den. Förr låg state
+ * bara i databasen: den som startade en koppling kunde skicka Microsoft-adressen
+ * till en kollega, och kollegans kalender kopplades till den förstes konto – eller
+ * tvärtom logga in någon på angriparens konto (säkerhetsgranskning 2026-12-28, fynd 5).
+ */
+const MS_STATE_COOKIE = 'boka_ms_state';
+function bindOauthTillWebblasare(res) {
+  const bindning = randomToken(16);
+  res.setHeader('set-cookie', `${MS_STATE_COOKIE}=${bindning}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=900`);
+  return hashToken(bindning);
+}
 
 router.get('/auth/ms/start', async (req, res) => {
   const user = await currentUser(req);
@@ -958,9 +1051,9 @@ router.get('/auth/ms/start', async (req, res) => {
   const { verifier, challenge } = pkce();
   const state = randomToken(16);
   await q(
-    `INSERT INTO oauth_states (state, user_id, verifier, purpose, expires_at)
-     VALUES ($1, $2, $3, 'connect', now() + interval '15 minutes')`,
-    [state, user.id, verifier]
+    `INSERT INTO oauth_states (state, user_id, verifier, purpose, expires_at, browser_hash)
+     VALUES ($1, $2, $3, 'connect', now() + interval '15 minutes', $4)`,
+    [state, user.id, verifier, bindOauthTillWebblasare(res)]
   );
   res.redirect(graph.authorizeUrl({ state, challenge, loginHint: user.email }));
 });
@@ -977,9 +1070,9 @@ router.get('/auth/ms/login', async (req, res) => {
   const { verifier, challenge } = pkce();
   const state = randomToken(16);
   await q(
-    `INSERT INTO oauth_states (state, user_id, verifier, purpose, expires_at)
-     VALUES ($1, NULL, $2, 'login', now() + interval '15 minutes')`,
-    [state, verifier]
+    `INSERT INTO oauth_states (state, user_id, verifier, purpose, expires_at, browser_hash)
+     VALUES ($1, NULL, $2, 'login', now() + interval '15 minutes', $3)`,
+    [state, verifier, bindOauthTillWebblasare(res)]
   );
   res.redirect(graph.authorizeUrl({ state, challenge }));
 });
@@ -990,6 +1083,20 @@ router.get('/auth/ms/callback', async (req, res) => {
   const { rows } = await q('DELETE FROM oauth_states WHERE state = $1 AND expires_at > now() RETURNING *', [state]);
   const st = rows[0];
   if (!st) return res.redirect(`${PUBLIC_URL}/admin?ms=state`);
+  // Webbläsaren måste vara den som startade (fynd 5). Kakan förbrukas.
+  const bindning = cookies(req)[MS_STATE_COOKIE];
+  res.setHeader('set-cookie', `${MS_STATE_COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0`);
+  if (!bindning || !st.browser_hash || hashToken(bindning) !== st.browser_hash) {
+    await audit('system', 'ms_state_fel_webblasare', { purpose: st.purpose, userId: st.user_id });
+    return res.redirect(`${PUBLIC_URL}/admin?ms=state`);
+  }
+  if (st.purpose === 'connect') {
+    const inloggad = await currentUser(req);
+    if (!inloggad || inloggad.id !== st.user_id) {
+      await audit('system', 'ms_connect_annan_anvandare', { userId: st.user_id });
+      return res.redirect(`${PUBLIC_URL}/admin?ms=state`);
+    }
+  }
   if (req.query.error) return res.redirect(`${PUBLIC_URL}/admin?ms=nekad`);
 
   try {
@@ -1016,6 +1123,17 @@ router.get('/auth/ms/callback', async (req, res) => {
     let userId = st.user_id;
     let nyttKonto = false;
 
+    // Vid koppling måste Microsoft-kontot ha användarens egen adress (fynd 5). Det
+    // stoppar också att fel konto kopplas av misstag, t.ex. tenantens admin.
+    if (st.purpose === 'connect') {
+      const { rows: agare } = await q('SELECT email FROM users WHERE id = $1', [st.user_id]);
+      const ms = [profile.mail, profile.userPrincipalName].filter(Boolean).map((x) => x.toLowerCase());
+      if (!agare[0] || !ms.includes(agare[0].email.toLowerCase())) {
+        await audit(upn || 'okänd', 'ms_connect_fel_konto', { userId: st.user_id });
+        return res.redirect(`${PUBLIC_URL}/admin?ms=fel-konto`);
+      }
+    }
+
     if (st.purpose === 'login') {
       if (!epost) return res.redirect(`${PUBLIC_URL}/admin?ms=ingen-adress`);
       if (!domainAllowed(epost)) {
@@ -1023,10 +1141,14 @@ router.get('/auth/ms/callback', async (req, res) => {
         return res.redirect(`${PUBLIC_URL}/admin?ms=doman`);
       }
 
-      const befintlig = await q('SELECT id, active FROM users WHERE lower(email) = $1', [epost]);
+      const befintlig = await q('SELECT id, active, role FROM users WHERE lower(email) = $1', [epost]);
       if (befintlig.rowCount) {
         if (!befintlig.rows[0].active) {
           await audit(epost, 'ms_login_nekad_inaktiv', {});
+          return res.redirect(`${PUBLIC_URL}/admin?ms=inaktiv`);
+        }
+        if (befintlig.rows[0].role === 'extern') {
+          await audit(epost, 'ms_login_nekad_extern', {});
           return res.redirect(`${PUBLIC_URL}/admin?ms=inaktiv`);
         }
         userId = befintlig.rows[0].id;
@@ -1403,9 +1525,9 @@ router.put('/api/admin/password', requireAuth, async (req, res) => {
     return bad(res, 401, 'Fel nuvarande lösenord');
   }
   await q('UPDATE users SET password_hash = $2 WHERE id = $1', [req.user.id, hashPassword(next)]);
-  await q('DELETE FROM sessions WHERE user_id = $1', [req.user.id]);
-  await audit(req.user.email, 'password_changed', {});
-  res.json({ ok: true });
+  const aterkallade = await saguppAllAtkomst(req.user.id); // fynd 9
+  await audit(req.user.email, 'password_changed', { agentnycklarAterkallade: aterkallade });
+  res.json({ ok: true, agentnycklarAterkallade: aterkallade });
 });
 
 /* ---------- agentnycklar (kräver inloggad session, aldrig en agent) ---------- */
@@ -1494,11 +1616,11 @@ router.post('/api/extern/:token', async (req, res) => {
     return bad(res, 400, err.message);
   }
 
-  await q('UPDATE users SET feed_url = $2, feed_error = NULL WHERE id = $1', [user.id, url]);
-  const resultat = await feedSync.uppdatera({ ...user, feed_url: url });
+  // Adressen sparas först när kalendern gått att läsa (granskning 2026-12-28, fynd 2).
+  const resultat = await feedSync.uppdatera(user, { nyAdress: url });
   await audit(user.email, 'prenumeration_sparad', { userId: user.id, via: 'personlig länk', ok: resultat.ok });
 
-  if (!resultat.ok) return bad(res, 502, `Adressen sparades, men kalendern kunde inte läsas: ${resultat.skal}`);
+  if (!resultat.ok) return bad(res, 502, `Adressen sparades inte – kalendern kunde inte läsas: ${resultat.skal}`);
   res.json({ ok: true, antalTider: resultat.antal });
 });
 
@@ -1598,6 +1720,9 @@ router.use((req, res, next) => {
   if (req.method === 'GET' && req.path !== '/' && req.path.endsWith('/')) {
     let mal = req.originalUrl.replace(/\/+(\?|$)/, '$1');
     if (mal === req.originalUrl) return next();
+    // Flera snedstreck (eller bakstreck) först gör adressen till en annan webbplats:
+    // //ond.example/ blev //ond.example (granskning 2026-12-28, fynd 8).
+    mal = '/' + mal.replace(/^[\/\\]+/, '');
     // Nginx strippar /boka innan appen ser sökvägen, men skickar med prefixet
     // som header. Utan detta pekar omdirigeringen på fel plats.
     const prefix = str(req.get('x-forwarded-prefix') || '', 100).replace(/\/+$/, '');

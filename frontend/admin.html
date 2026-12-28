@@ -2627,7 +2627,8 @@
     else if (svar === 'valkommen') notis(meddelande, `Välkommen! Kontot är skapat och kalendern kopplad. Din bokningssida är ${location.origin}${bas}/${jag.user.slug} — lägg upp en mötestyp under fliken Mötestyper.`, 'ok');
     else if (svar === 'nekad') notis(meddelande, 'Inloggningen avbröts i Microsofts dialog.', 'fel');
     else if (svar === 'fel') notis(meddelande, 'Något gick fel mot Microsoft. Se fliken Microsoft 365.', 'fel');
-    else if (svar === 'state') notis(meddelande, 'Inloggningen tog för lång tid. Försök igen.', 'fel');
+    else if (svar === 'state') notis(meddelande, 'Inloggningen kunde inte slutföras – den tog för lång tid eller startades i en annan webbläsare. Försök igen härifrån.', 'fel');
+    else if (svar === 'fel-konto') notis(meddelande, 'Kalendern kopplades INTE. Kontot du valde i Microsoft har inte samma e-postadress som ditt konto här. Logga in i Microsoft med din egen adress och försök igen.', 'fel');
     else if (svar === 'ingen-brevlada') {
       notis(meddelande, 'Kalendern kopplades INTE. Kontot du valde i Microsoft har ingen brevlåda — se fliken Microsoft 365.', 'fel');
     }

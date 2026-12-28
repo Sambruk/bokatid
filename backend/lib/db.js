@@ -35,7 +35,11 @@ async function applySchema() {
 async function seed() {
   const email = process.env.ADMIN_EMAIL;
   if (!email) return;
-  const existing = await q('SELECT id FROM users WHERE email = $1', [email]);
+  // Bara när tabellen är tom. Förr letades exakt ADMIN_EMAIL upp vid varje start,
+  // så en borttagen första administratör kom tillbaka med lösenordet ur .env – och
+  // en ändrad adress med samma kortnamn stoppade starten helt
+  // (säkerhetsgranskning 2026-12-28, fynd 4).
+  const existing = await q('SELECT 1 FROM users LIMIT 1');
   if (existing.rowCount) return;
 
   const hash = process.env.ADMIN_PASSWORD ? hashPassword(process.env.ADMIN_PASSWORD) : null;
@@ -65,6 +69,20 @@ async function seed() {
   await audit('system', 'seed', { userId, email });
 }
 
+/**
+ * Säger upp all åtkomst när ett lösenord byts eller återställs: sessioner,
+ * oanvända återställningslänkar och agentnycklar. Förr överlevde nycklar (upp
+ * till 365 dagar) och tidigare begärda länkar, så den som kommit åt kontot
+ * behöll åtkomsten (säkerhetsgranskning 2026-12-28, fynd 9).
+ * Returnerar antalet återkallade agentnycklar.
+ */
+async function saguppAllAtkomst(userId) {
+  await q('DELETE FROM sessions WHERE user_id = $1', [userId]);
+  await q('DELETE FROM password_resets WHERE user_id = $1 AND used_at IS NULL', [userId]);
+  const { rowCount } = await q('UPDATE api_tokens SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL', [userId]);
+  return rowCount;
+}
+
 function audit(actor, action, detail = {}) {
   return q('INSERT INTO audit_log (actor, action, detail) VALUES ($1, $2, $3)', [
     actor,
@@ -73,4 +91,5 @@ function audit(actor, action, detail = {}) {
   ]).catch(() => {});
 }
 
-module.exports = { pool, q, waitForDatabase, applySchema, seed, audit };
+module.exports = {
+  saguppAllAtkomst, pool, q, waitForDatabase, applySchema, seed, audit };

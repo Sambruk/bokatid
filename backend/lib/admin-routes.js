@@ -300,8 +300,8 @@ module.exports = function adminRoutes({ router, requireAuth, helpers }) {
     if (nytt.length < 12) return bad(res, 400, 'Lösenordet måste vara minst 12 tecken');
     const { rowCount } = await q('UPDATE users SET password_hash = $2 WHERE id = $1', [id, hashPassword(nytt)]);
     if (!rowCount) return bad(res, 404, 'Användaren finns inte');
-    await q('DELETE FROM sessions WHERE user_id = $1', [id]);
-    await audit(req.user.email, 'user_password_set', { userId: id });
+    const aterkallade = await require('./db').saguppAllAtkomst(id); // sessioner, länkar, agentnycklar (fynd 9)
+    await audit(req.user.email, 'user_password_set', { userId: id, agentnycklarAterkallade: aterkallade });
     // Lösenordet visas en gång för superadmin att lämna vidare.
     res.json({ ok: true, password: nytt });
   });
@@ -349,15 +349,12 @@ module.exports = function adminRoutes({ router, requireAuth, helpers }) {
       return bad(res, 400, err.message);
     }
 
-    await q('UPDATE users SET feed_url = $2, feed_error = NULL, feed_checked_at = NULL WHERE id = $1', [
-      user.id,
-      url,
-    ]);
-    const resultat = await feedSync.uppdatera({ ...user, feed_url: url });
+    // Adressen sparas först när kalendern gått att läsa (granskning 2026-12-28, fynd 2).
+    const resultat = await feedSync.uppdatera(user, { nyAdress: url });
     await audit(actor, 'prenumeration_sparad', { userId: user.id, ok: resultat.ok, antal: resultat.antal });
 
     if (!resultat.ok) {
-      return bad(res, 502, `Adressen sparades, men kalendern kunde inte läsas: ${resultat.skal}`);
+      return bad(res, 502, `Adressen sparades inte – kalendern kunde inte läsas: ${resultat.skal}`);
     }
     res.json({ ok: true, antalTider: resultat.antal });
   }

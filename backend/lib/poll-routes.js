@@ -1035,14 +1035,30 @@ module.exports = function pollRoutes({ router, requireAuth, helpers }) {
     if (!isEmail(email)) return bad(res, 400, 'Ange en giltig e-postadress');
 
     if (!deltagare) {
+      // Adressen hör redan till en deltagare och ingen giltig personlig länk skickades
+      // med: ändra ingenting. Förr skrevs namnet över, svaren sparades i den personens
+      // namn och hens personliga länk kom tillbaka i svaret – det räckte att känna
+      // omröstningslänken och adressen (säkerhetsgranskning 2026-12-28, fynd 6).
+      // Personen får i stället sin egen länk med e-post.
+      const befintlig = poll.participants.find((p) => String(p.email).toLowerCase() === email);
+      if (befintlig) {
+        if (rateLimit(`vote:lank:${befintlig.id}`, 1, 10 * 60_000)) {
+          await inbjudan({ poll, host: { name: poll.host_name, email: poll.host_email }, deltagare: befintlig, options: poll.options, alla: poll.participants })
+            .catch(() => null);
+        }
+        await audit(email, 'poll_vote_befintlig_adress', { pollId: poll.id });
+        return bad(res, 409, 'Den adressen finns redan med i omröstningen. Vi har skickat din personliga svarslänk dit – svara via den.');
+      }
+      // Tak för hur många som kan anmäla sig själva; varje ny får ett kvitto (rapportens avsnitt 4).
+      if (poll.participants.length >= 200) return bad(res, 409, 'Omröstningen har nått sitt största antal deltagare.');
       const { rows } = await q(
         `INSERT INTO poll_participants (poll_id, name, email, org, token)
          VALUES ($1,$2,$3,$4,$5)
-         ON CONFLICT (poll_id, lower(email))
-           DO UPDATE SET name = EXCLUDED.name, org = COALESCE(EXCLUDED.org, poll_participants.org)
+         ON CONFLICT (poll_id, lower(email)) DO NOTHING
          RETURNING *`,
         [poll.id, name, email, str(req.body?.org, 160) || null, randomToken(18)]
       );
+      if (!rows[0]) return bad(res, 409, 'Den adressen finns redan med i omröstningen. Svara via din personliga länk.');
       deltagare = rows[0];
     } else if (name !== deltagare.name) {
       await q('UPDATE poll_participants SET name = $2 WHERE id = $1', [deltagare.id, name]);
